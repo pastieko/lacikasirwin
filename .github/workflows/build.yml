@@ -1,4 +1,4 @@
-name: Build KasirPro untuk Windows
+name: Build KasirPro untuk Windows 7 / 8 / 10 / 11
 
 on:
   push:
@@ -7,17 +7,30 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false   # kalau x64 gagal, x86 tetap dicoba
+      matrix:
+        arsitektur: [x64, x86]   # x64 = Windows 64-bit, x86 = Windows 32-bit
     steps:
       - name: Ambil kode
         uses: actions/checkout@v4
 
-      - name: Siapkan Python
+      # Python 3.8 = versi terakhir yang masih bisa jalan di Windows 7
+      - name: Siapkan Python 3.8 (${{ matrix.arsitektur }})
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.8"
+          architecture: ${{ matrix.arsitektur }}
+
+      - name: Cek file dan versi Python
+        shell: pwsh
+        run: |
+          python --version
+          Get-ChildItem
+          if (!(Test-Path kasir_pro.py)) { throw "kasir_pro.py tidak ada di folder paling atas repository" }
 
       - name: Install library
-        run: python -m pip install pywin32 pyinstaller
+        run: python -m pip install pywin32==306 pyinstaller==5.13.2
 
       - name: Bangun KasirPro.exe
         run: python -m PyInstaller --onefile --noconsole --name KasirPro kasir_pro.py
@@ -29,5 +42,5 @@ jobs:
       - name: Simpan hasil
         uses: actions/upload-artifact@v4
         with:
-          name: KasirPro-windows
+          name: KasirPro-windows-${{ matrix.arsitektur }}
           path: dist/KasirPro.exe
