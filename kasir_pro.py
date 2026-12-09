@@ -8,11 +8,14 @@ Jalankan: python kasir_pro.py
 Data tersimpan di file kasir.db (satu folder dengan aplikasi).
 """
 import csv
+import hashlib
 import io
 import os
+import random
 import re
 import sqlite3
 import sys
+import tempfile
 import textwrap
 import tkinter as tk
 from contextlib import contextmanager
@@ -44,6 +47,7 @@ DEFAULT_SETTING = {
     "laci": LACI[0],            # model laci: pin 2 (standar) / pin 5 / tidak ada
     "kasir": "Kasir 1",
     "fee_marketing": "3",       # fee marketing standar (%) bila barang tak punya fee sendiri
+    "struk_barcode": "1",       # 1 = angka barcode/kode barang ikut tercetak di struk
 }
 METODE = ["Tunai", "QRIS", "Transfer", "Debit"]
 
@@ -137,6 +141,10 @@ def angka(s: str) -> int:
 PPN_PERSEN = 11  # tarif PPN (%), ubah di sini bila perlu
 
 
+def hari_ini() -> str:
+    return date.today().isoformat()
+
+
 def pasang_ribuan(var, entry=None):
     """Isi kolom otomatis diberi titik ribuan saat diketik: 1500000 -> 1.500.000."""
     sibuk = [False]
@@ -159,6 +167,12 @@ def pasang_ribuan(var, entry=None):
 
 def teks(s: str) -> bytes:
     return s.encode("cp437", errors="replace")
+
+
+def nama_item(it: dict, S: dict) -> str:
+    """Nama barang di struk; bila diaktifkan diikuti angka barcode: 'Banana Strudel 0006551'."""
+    kode = str(it.get("kode") or "").strip()
+    return f"{it['nama']} {kode}" if S.get("struk_barcode", "1") == "1" and kode else it["nama"]
 
 
 def baris(kiri: str, kanan: str, L: int) -> str:
@@ -208,8 +222,18 @@ def init_db():
         for nama in ("marketing", "rombongan", "no_stiker"):
             if nama not in ada:
                 c.execute(f"ALTER TABLE transaksi ADD COLUMN {nama} TEXT")
-        c.execute("CREATE TABLE IF NOT EXISTS stiker(no TEXT PRIMARY KEY, "
-                  "rombongan TEXT NOT NULL, marketing TEXT DEFAULT '')")
+        # daftar rombongan per hari: kunci (tanggal, no); hari lain tetap tersimpan
+        c.execute("CREATE TABLE IF NOT EXISTS stiker(tanggal TEXT NOT NULL, no TEXT NOT NULL, "
+                  "rombongan TEXT NOT NULL, marketing TEXT DEFAULT '', PRIMARY KEY(tanggal, no))")
+        if "tanggal" not in {r["name"] for r in c.execute("PRAGMA table_info(stiker)")}:
+            # migrasi database lama (stiker tanpa tanggal): isinya dianggap daftar hari ini
+            c.execute("ALTER TABLE stiker RENAME TO stiker_lama")
+            c.execute("CREATE TABLE stiker(tanggal TEXT NOT NULL, no TEXT NOT NULL, "
+                      "rombongan TEXT NOT NULL, marketing TEXT DEFAULT '', "
+                      "PRIMARY KEY(tanggal, no))")
+            c.execute("INSERT INTO stiker(tanggal,no,rombongan,marketing) "
+                      "SELECT ?,no,rombongan,marketing FROM stiker_lama", (hari_ini(),))
+            c.execute("DROP TABLE stiker_lama")
         ada_i = {r["name"] for r in c.execute("PRAGMA table_info(item)")}
         for nama in ("fee_biro", "fee_marketing"):  # persen saat barang terjual
             if nama not in ada_i:
@@ -408,7 +432,7 @@ def buat_struk(d: dict, S: dict, buka_laci: bool) -> bytes:
             out += kv(label, d[key])
     out += teks(garis)
     for it in d["items"]:
-        for ln in textwrap.wrap(it["nama"], L) or [""]:
+        for ln in textwrap.wrap(nama_item(it, S), L) or [""]:
             out += teks(ln + "\n")
         out += teks(baris(f"  {it['qty']} x {num(it['harga'])}", num(it["qty"] * it["harga"]), L))
     out += teks(garis)
@@ -459,27 +483,37 @@ def teks_laporan(lap: dict, S: dict, L: int) -> str:
 
 # ---------------------------------------------------------------- aplikasi
 # ------------------------------------------------------- stiker / rombongan
-def daftar_stiker():
+def daftar_stiker(tgl: str = None):
+    """Daftar rombongan pada satu hari (default hari ini); hari lain tidak tampil."""
     with conn() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM stiker ORDER BY length(no), no")]
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM stiker WHERE tanggal=? ORDER BY length(no), no", (tgl or hari_ini(),))]
 
 
-def ambil_stiker(no: str):
+def daftar_stiker_semua():
+    """Semua rombongan dari seluruh hari (untuk pilihan filter laporan)."""
     with conn() as c:
-        r = c.execute("SELECT * FROM stiker WHERE no=?", (no,)).fetchone()
+        return [dict(r) for r in c.execute(
+            "SELECT DISTINCT no, rombongan FROM stiker ORDER BY length(no), no, rombongan")]
+
+
+def ambil_stiker(no: str, tgl: str = None):
+    with conn() as c:
+        r = c.execute("SELECT * FROM stiker WHERE tanggal=? AND no=?",
+                      (tgl or hari_ini(), no)).fetchone()
     return dict(r) if r else None
 
 
 def simpan_stiker(no: str, rombongan: str, marketing: str = ""):
     with conn() as c:
-        c.execute("INSERT INTO stiker(no,rombongan,marketing) VALUES(?,?,?) "
-                  "ON CONFLICT(no) DO UPDATE SET rombongan=excluded.rombongan, "
-                  "marketing=excluded.marketing", (no, rombongan, marketing))
+        c.execute("INSERT INTO stiker(tanggal,no,rombongan,marketing) VALUES(?,?,?,?) "
+                  "ON CONFLICT(tanggal,no) DO UPDATE SET rombongan=excluded.rombongan, "
+                  "marketing=excluded.marketing", (hari_ini(), no, rombongan, marketing))
 
 
 def hapus_stiker(no: str):
     with conn() as c:
-        c.execute("DELETE FROM stiker WHERE no=?", (no,))
+        c.execute("DELETE FROM stiker WHERE tanggal=? AND no=?", (hari_ini(), no))
 
 
 def fmt_persen(v) -> str:
@@ -560,7 +594,7 @@ def buat_struk_retur(d: dict, S: dict, buka_laci: bool) -> bytes:
         out += b"".join(teks(ln + "\n") for ln in textwrap.wrap(f"Alasan   : {d['alasan']}", L))
     out += teks(garis)
     for it in d["items"]:
-        for ln in textwrap.wrap(it["nama"], L) or [""]:
+        for ln in textwrap.wrap(nama_item(it, S), L) or [""]:
             out += teks(ln + "\n")
         out += teks(baris(f"  {it['qty']} x {num(it['harga'])}", num(it["qty"] * it["harga"]), L))
     out += teks(garis)
@@ -577,16 +611,20 @@ def _bulat(x: float) -> int:
 
 def data_biro(dari: str, sampai: str, stiker: str = None) -> list:
     """Belanja per rombongan (stiker), dikelompokkan per persen bonus barang.
+    Persen dibaca dari data barang SAAT LAPORAN dibuat (berlaku juga untuk penjualan lama);
+    bila barang sudah dihapus, dipakai persen yang tercatat saat terjual.
     Retur barang ikut mengurangi (dihitung di tanggal retur)."""
     sql = ("SELECT stiker, MAX(rombongan) AS rombongan, nama, persen, SUM(qty) AS qty, "
            "SUM(belanja) AS belanja FROM ("
            "SELECT x.no_stiker AS stiker, x.rombongan AS rombongan, i.kode AS kode, i.nama AS nama, "
-           "COALESCE(i.fee_biro, p.fee_biro, 0) AS persen, i.qty AS qty, "
+           "CASE WHEN p.kode IS NOT NULL THEN COALESCE(p.fee_biro, 0) "
+           "ELSE COALESCE(i.fee_biro, 0) END AS persen, i.qty AS qty, "
            "i.qty*i.harga AS belanja, substr(x.waktu,1,10) AS tgl "
            "FROM item i JOIN transaksi x ON x.id=i.trx_id LEFT JOIN produk p ON p.kode=i.kode "
            "UNION ALL "
            "SELECT r.no_stiker, r.rombongan, ri.kode, ri.nama, "
-           "COALESCE(ri.fee_biro, p.fee_biro, 0), -ri.qty, -ri.qty*ri.harga, substr(r.waktu,1,10) "
+           "CASE WHEN p.kode IS NOT NULL THEN COALESCE(p.fee_biro, 0) "
+           "ELSE COALESCE(ri.fee_biro, 0) END, -ri.qty, -ri.qty*ri.harga, substr(r.waktu,1,10) "
            "FROM retur_item ri JOIN retur r ON r.id=ri.retur_id "
            "LEFT JOIN produk p ON p.kode=ri.kode) "
            "WHERE tgl BETWEEN ? AND ? AND COALESCE(stiker,'')<>'' ")
@@ -597,11 +635,11 @@ def data_biro(dari: str, sampai: str, stiker: str = None) -> list:
     sql += "GROUP BY stiker, kode, nama, persen HAVING qty<>0 OR belanja<>0 ORDER BY stiker"
     with conn() as c:
         rows = [dict(r) for r in c.execute(sql, par)]
-    master = {s["no"]: s["rombongan"] for s in daftar_stiker()}
+    master = {s["no"]: s["rombongan"] for s in daftar_stiker()}  # hanya cadangan (hari ini)
     hasil = {}
     for r in rows:
         h = hasil.setdefault(r["stiker"], dict(
-            stiker=r["stiker"], rombongan=master.get(r["stiker"]) or r["rombongan"] or "",
+            stiker=r["stiker"], rombongan=r["rombongan"] or master.get(r["stiker"]) or "",
             grup={}, belanja=0, bonus=0))
         bonus = _bulat(r["belanja"] * r["persen"] / 100.0)
         g = h["grup"].setdefault(r["persen"], dict(persen=r["persen"], items=[],
@@ -621,36 +659,50 @@ def data_biro(dari: str, sampai: str, stiker: str = None) -> list:
 
 
 def data_marketing(dari: str, sampai: str, marketing: str = None) -> list:
-    """Fee marketing per marketing, dirinci per rombongan (stiker). Retur ikut mengurangi."""
+    """Fee marketing per marketing -> per rombongan -> per persen fee barang.
+    Fee = belanja x persen fee barang (barang tanpa fee sendiri memakai fee standar Pengaturan).
+    Persen dibaca dari data barang saat laporan dibuat (berlaku juga untuk penjualan lama).
+    Retur ikut mengurangi."""
     standar = _persen(load_settings().get("fee_marketing")) or 0.0
-    sql = ("SELECT marketing, stiker, rombongan, COUNT(DISTINCT xid) AS trx, "
-           "SUM(belanja) AS belanja, SUM(belanja*COALESCE(fm, ?)/100.0) AS fee FROM ("
-           "SELECT x.marketing AS marketing, COALESCE(x.no_stiker,'') AS stiker, "
-           "COALESCE(x.rombongan,'') AS rombongan, x.id AS xid, i.qty*i.harga AS belanja, "
-           "COALESCE(i.fee_marketing, p.fee_marketing) AS fm, substr(x.waktu,1,10) AS tgl "
+    sql = ("SELECT marketing, rombongan, persen, SUM(belanja) AS belanja, "
+           "SUM(belanja*persen/100.0) AS fee FROM ("
+           "SELECT x.marketing AS marketing, COALESCE(x.rombongan,'') AS rombongan, "
+           "i.qty*i.harga AS belanja, "
+           "CASE WHEN p.kode IS NOT NULL THEN COALESCE(p.fee_marketing, ?) "
+           "ELSE COALESCE(i.fee_marketing, ?) END AS persen, substr(x.waktu,1,10) AS tgl "
            "FROM item i JOIN transaksi x ON x.id=i.trx_id LEFT JOIN produk p ON p.kode=i.kode "
            "UNION ALL "
-           "SELECT r.marketing, COALESCE(r.no_stiker,''), COALESCE(r.rombongan,''), NULL, "
-           "-ri.qty*ri.harga, COALESCE(ri.fee_marketing, p.fee_marketing), substr(r.waktu,1,10) "
+           "SELECT r.marketing, COALESCE(r.rombongan,''), -ri.qty*ri.harga, "
+           "CASE WHEN p.kode IS NOT NULL THEN COALESCE(p.fee_marketing, ?) "
+           "ELSE COALESCE(ri.fee_marketing, ?) END, substr(r.waktu,1,10) "
            "FROM retur_item ri JOIN retur r ON r.id=ri.retur_id "
            "LEFT JOIN produk p ON p.kode=ri.kode) "
            "WHERE tgl BETWEEN ? AND ? AND COALESCE(marketing,'')<>'' ")
-    par = [standar, dari, sampai]
+    par = [standar, standar, standar, standar, dari, sampai]
     if marketing:
         sql += "AND marketing=? "
         par.append(marketing)
-    sql += "GROUP BY marketing, stiker, rombongan ORDER BY marketing, length(stiker), stiker"
+    sql += "GROUP BY marketing, rombongan, persen ORDER BY marketing, rombongan, persen DESC"
     with conn() as c:
         rows = [dict(r) for r in c.execute(sql, par)]
+        trx = {(r["marketing"], r["rombongan"]): r["n"] for r in c.execute(
+            "SELECT marketing, COALESCE(rombongan,'') AS rombongan, COUNT(*) AS n FROM transaksi "
+            "WHERE substr(waktu,1,10) BETWEEN ? AND ? GROUP BY marketing, rombongan",
+            (dari, sampai))}
     hasil = {}
     for r in rows:
-        r["fee"] = _bulat(r["fee"])
         m = hasil.setdefault(r["marketing"], dict(marketing=r["marketing"], baris=[],
                                                   trx=0, belanja=0, fee=0))
-        m["baris"].append(r)
-        m["trx"] += r["trx"]
-        m["belanja"] += r["belanja"]
-        m["fee"] += r["fee"]
+        if not m["baris"] or m["baris"][-1]["rombongan"] != r["rombongan"]:
+            n = trx.get((r["marketing"], r["rombongan"]), 0)
+            m["baris"].append(dict(rombongan=r["rombongan"], trx=n, belanja=0, fee=0, grup=[]))
+            m["trx"] += n
+        rb = m["baris"][-1]
+        g = dict(persen=r["persen"], belanja=r["belanja"], fee=_bulat(r["fee"]))
+        rb["grup"].append(g)
+        for obj in (rb, m):
+            obj["belanja"] += g["belanja"]
+            obj["fee"] += g["fee"]
     return list(hasil.values())
 
 
@@ -776,25 +828,28 @@ def pdf_biro(dari: str, sampai: str, stiker: str, S: dict, path: str) -> bool:
         return False
     sub = f"Periode {_tgl_id(dari)} s/d {_tgl_id(sampai)}"
     if stiker:
-        sub += f"   |   Stiker {stiker}"
+        sub += f"   |   Rombongan {data[0]['rombongan']}"
+    # nomor unik acak (6 digit, tidak ada yang kembar) menggantikan nomor stiker di laporan
+    for h, kode in zip(data, random.sample(range(100000, 1000000), len(data))):
+        h["kode"] = str(kode)
     pdf = PdfLaporan(S["nama_toko"], "LAPORAN BONUS BIRO (per persen barang)", sub)
     K = [(40, 22, "l"), (66, 252, "l"), (322, 44, "r"), (370, 90, "r"), (464, 91, "r")]
     if len(data) > 1:  # halaman ringkasan semua rombongan
         K2 = [(40, 22, "l"), (66, 50, "l"), (120, 246, "l"), (370, 90, "r"), (464, 91, "r")]
         pdf.teks(40, pdf.y, "RINGKASAN SEMUA ROMBONGAN", 10, True)
         pdf.y -= 18
-        kepala = lambda: pdf.baris(K2, ["No", "Stiker", "Rombongan", "Belanja", "Bonus"],
+        kepala = lambda: pdf.baris(K2, ["No", "No. Unik", "Rombongan", "Belanja", "Bonus"],
                                    True, abu=0.85, ulang=None)
         kepala()
         for n, h in enumerate(data, 1):
-            pdf.baris(K2, [n, h["stiker"], h["rombongan"], num(h["belanja"]), num(h["bonus"])],
+            pdf.baris(K2, [n, h["kode"], h["rombongan"], num(h["belanja"]), num(h["bonus"])],
                       ulang=kepala)
         pdf.garis(pdf.y + 10)
         pdf.baris(K2, ["", "", "TOTAL", num(sum(h["belanja"] for h in data)),
                        num(sum(h["bonus"] for h in data))], True, 10, 18)
         pdf.baru()
     for h in data:
-        judul = f"STIKER {h['stiker']}  -  {h['rombongan']}"
+        judul = f"NO. {h['kode']}  -  {h['rombongan']}"
         pdf.blok(pdf.y - 6, 20, 0.80)
         pdf.teks(44, pdf.y, judul, 11, True)
         pdf.y -= 26
@@ -832,7 +887,7 @@ def pdf_marketing(dari: str, sampai: str, marketing: str, S: dict, path: str) ->
         return False
     sub = f"Periode {_tgl_id(dari)} s/d {_tgl_id(sampai)}"
     pdf = PdfLaporan(S["nama_toko"], "LAPORAN FEE MARKETING", sub)
-    K = [(40, 22, "l"), (66, 44, "l"), (114, 176, "l"), (294, 36, "r"), (334, 86, "r"),
+    K = [(40, 22, "l"), (66, 224, "l"), (294, 36, "r"), (334, 86, "r"),
          (424, 40, "r"), (468, 87, "r")]
     if len(data) > 1:
         pdf.teks(40, pdf.y, "RINGKASAN SEMUA MARKETING", 10, True)
@@ -852,13 +907,20 @@ def pdf_marketing(dari: str, sampai: str, marketing: str, S: dict, path: str) ->
         pdf.blok(pdf.y - 6, 20, 0.80)
         pdf.teks(44, pdf.y, f"MARKETING: {m['marketing']}", 11, True)
         pdf.y -= 26
-        kepala = lambda: pdf.baris(K, ["No", "Stiker", "Rombongan", "Trx", "Belanja", "%", "Fee"],
+        kepala = lambda: pdf.baris(K, ["No", "Rombongan", "Trx", "Belanja", "%", "Fee"],
                                    True, abu=0.88)
         kepala()
         for n, r in enumerate(m["baris"], 1):
-            efektif = fmt_persen(round(r["fee"] * 100.0 / r["belanja"], 2)) if r["belanja"] else "0"
-            pdf.baris(K, [n, r["stiker"] or "-", r["rombongan"] or "-", r["trx"],
-                          num(r["belanja"]), efektif + "%", num(r["fee"])], ulang=kepala)
+            banyak = len(r["grup"]) > 1
+            pdf.ruang(15 * (1 + (len(r["grup"]) if banyak else 0)), kepala)
+            pers = "" if banyak else (fmt_persen(r["grup"][0]["persen"]) or "0") + "%"
+            pdf.baris(K, [n, r["rombongan"] or "-", r["trx"], num(r["belanja"]), pers,
+                          num(r["fee"])], bold=banyak, ulang=kepala)
+            if banyak:  # ada barang dengan fee berbeda: rincian belanja x persen
+                for g in r["grup"]:
+                    pdf.baris(K, ["", "      barang fee " + (fmt_persen(g["persen"]) or "0") + "%",
+                                  "", num(g["belanja"]), (fmt_persen(g["persen"]) or "0") + "%",
+                                  num(g["fee"])], size=8, tinggi=13, ulang=kepala)
         pdf.garis(pdf.y + 10, w=1.2)
         pdf.ruang(40)
         pdf.teks(420, pdf.y, "TOTAL BELANJA", 10, True, "r")
@@ -892,6 +954,9 @@ class App(tk.Tk):
         mf.add_command(label="Laporan", command=lambda: self.buka_jendela(self.t_lap))
         mf.add_command(label="Pengaturan", command=lambda: self.buka_jendela(self.t_set))
         mf.add_separator()
+        mf.add_command(label="Buka Laci (manual, isi alasan)", command=self.laci_manual)
+        mf.add_command(label="Buka Laci Otomatis   (F12)", command=self.laci_otomatis)
+        mf.add_separator()
         mf.add_command(label="Impor Data Barang (CSV)...", command=self.impor_csv)
         mf.add_separator()
         mf.add_command(label="Keluar", command=self.destroy)
@@ -912,7 +977,7 @@ class App(tk.Tk):
         nb.pack(fill="both", expand=True)
         self.t_kasir, self.t_produk = ttk.Frame(nb), ttk.Frame(nb)
         self.t_lap = self._buat_jendela("Laporan", 900, 680)
-        self.t_set = self._buat_jendela("Pengaturan", 640, 540)
+        self.t_set = self._buat_jendela("Pengaturan", 640, 580)
         for f, n in ((self.t_kasir, "Kasir"), (self.t_produk, "Produk")):
             nb.add(f, text=f"  {n}  ")
         self.build_kasir()
@@ -922,6 +987,7 @@ class App(tk.Tk):
         self.bind("<F2>", lambda e: self.e_kode.focus_set())
         self.bind("<F3>", lambda e: self.input_rombongan())
         self.bind("<F4>", lambda e: self.retur_barang())
+        self.bind("<F12>", lambda e: (self.laci_otomatis(), "break")[1])
         self.bind("<F10>", lambda e: (self.bayar(), "break")[1])  # "break": cegah F10 buka menu Windows
         self.e_kode.focus_set()
 
@@ -1057,8 +1123,8 @@ class App(tk.Tk):
                    style="Aksen.TButton").pack(fill="x", ipady=10, pady=4)
         ttk.Button(side, text="Cetak ulang struk terakhir",
                    command=self.cetak_ulang).pack(fill="x", pady=2)
-        ttk.Button(side, text="Buka laci (manual)",
-                   command=self.laci_manual).pack(fill="x", pady=2)
+        ttk.Button(side, text="Daftar rombongan  [F3]",
+                   command=self.input_rombongan).pack(fill="x", pady=2)
         self.lbl_last = ttk.Label(side, text="", foreground=HIJAU,
                                   font=("Segoe UI", 12, "bold"), wraplength=240)
         self.lbl_last.pack(anchor="w", pady=10)
@@ -1100,6 +1166,49 @@ class App(tk.Tk):
         win.transient(self)
         win.configure(bg=BG)
         win.resizable(False, False)
+
+        # ---- daftar rombongan: cari / pilih, Enter atau klik 2x = langsung dipakai
+        lf = ttk.Frame(win, padding=(18, 18, 18, 0))
+        lf.pack(fill="x")
+        ttk.Label(lf, text=f"Daftar rombongan HARI INI ({date.today().strftime('%d/%m/%Y')})"
+                           " - ketik untuk mencari, Enter = pilih").pack(anchor="w")
+        v_cari = tk.StringVar()
+        e_cari = ttk.Entry(lf, textvariable=v_cari, width=50)
+        e_cari.pack(fill="x", pady=(4, 4))
+        lb_daf = tk.Listbox(lf, height=8, font=("Segoe UI", 11), bg=PANEL, fg=FG,
+                            selectbackground=AKSEN, selectforeground="#000000",
+                            highlightthickness=1, highlightbackground="#333333",
+                            relief="flat", activestyle="none", exportselection=False)
+        lb_daf.pack(fill="x")
+        tampil = []
+
+        def isi_daftar(*_):
+            kata = v_cari.get().strip().lower()
+            tampil[:] = [r for r in daftar_stiker()
+                         if not kata or kata in f"{r['no']} {r['rombongan']}".lower()]
+            lb_daf.delete(0, "end")
+            for r in tampil:
+                lb_daf.insert("end", f"{r['no']} - {r['rombongan']}")
+            if tampil:
+                lb_daf.selection_set(0)
+
+        def pilih_daftar(*_):
+            sel = lb_daf.curselection()
+            if not sel:
+                return "break"
+            v_tmp.set(f"{tampil[sel[0]]['no']} - {tampil[sel[0]]['rombongan']}")
+            terapkan()
+            selesai()
+            return "break"
+
+        def ke_daftar(d):
+            if tampil:
+                lb_daf.focus_set()
+                if d < 0:
+                    lb_daf.selection_clear(0, "end")
+                    lb_daf.selection_set(0)
+            return "break"
+
         f = ttk.Frame(win, padding=18)
         f.pack()
 
@@ -1122,6 +1231,7 @@ class App(tk.Tk):
                              values=daftar_marketing())
         cb_mk.grid(row=2, column=1, sticky="w")
         ttk.Label(f, text="Stiker baru: ketik nomornya, isi nama rombongan, lalu OK (tersimpan).\n"
+                          "Daftar ini per hari: besok mulai kosong, daftar hari lalu tetap tersimpan.\n"
                           "Berlaku untuk transaksi berikutnya, kosong lagi setelah dibayar.",
                   foreground=MUTED, font=("Segoe UI", 9), justify="left").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
@@ -1175,6 +1285,7 @@ class App(tk.Tk):
                                    "(Riwayat transaksi tetap aman.)", parent=win):
                 hapus_stiker(no)
                 cb_stk.config(values=daftar_label())
+                isi_daftar()
                 kosongkan()
 
         bf = ttk.Frame(f)
@@ -1188,6 +1299,14 @@ class App(tk.Tk):
             (b_ok if terapkan() else e_romb).focus_set()
             return "break"
 
+        isi_daftar()
+        v_cari.trace_add("write", isi_daftar)
+        e_cari.bind("<Down>", lambda e: ke_daftar(1))
+        e_cari.bind("<Return>", lambda e: pilih_daftar() if tampil else "break")
+        lb_daf.bind("<Return>", pilih_daftar)
+        lb_daf.bind("<Double-Button-1>", pilih_daftar)
+        lb_daf.bind("<Up>", lambda e: (e_cari.focus_set(), "break")[1]
+                    if lb_daf.curselection() == (0,) else None)
         cb_stk.bind("<Return>", dari_stiker)
         cb_stk.bind("<<ComboboxSelected>>", dari_stiker)
         e_romb.bind("<Return>", lambda e: cb_mk.focus_set())
@@ -1201,7 +1320,7 @@ class App(tk.Tk):
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
         win.grab_set()
         win.focus_force()
-        cb_stk.focus_set()
+        e_cari.focus_set()
 
     def retur_barang(self):
         """File > Retur Barang: cari struk, pilih barang & jumlah yang dikembalikan."""
@@ -1372,11 +1491,18 @@ class App(tk.Tk):
     def total(self):
         return sum(i["harga"] * i["qty"] for i in self.cart)
 
-    def refresh(self):
+    def refresh(self, pilih=None):
+        """Isi ulang keranjang; baris yang sedang dipilih tetap terpilih."""
+        if pilih is None:
+            pilih = self._sel()
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.cart):
             self.tree.insert("", "end", iid=str(i), values=(
                 it["nama"], num(it["harga"]), it["qty"], num(it["harga"] * it["qty"])))
+        if pilih is not None and self.cart:
+            pilih = max(0, min(pilih, len(self.cart) - 1))
+            self.tree.selection_set(str(pilih))
+            self.tree.focus(str(pilih))
         self.lbl_total.config(text=rp(self.total()))
         self.hitung()
 
@@ -1545,7 +1671,7 @@ class App(tk.Tk):
         it = self.cart[i]
         baru = it["qty"] + d
         if baru <= 0:
-            del self.cart[i]
+            del self.cart[i]  # baris berikutnya (yang naik ke posisi ini) ikut terpilih
         else:
             stok = get_stok(it["kode"])
             if d > 0 and stok is not None and baru > stok:
@@ -1817,12 +1943,22 @@ class App(tk.Tk):
             messagebox.showerror(
                 "Printer bermasalah",
                 f"Transaksi {d['no']} SUDAH tersimpan, tetapi struk gagal dicetak:\n{e}\n\n"
-                "Gunakan 'Buka laci (manual)' dan 'Cetak ulang struk terakhir'.")
+                "Gunakan File > Buka Laci (atau F12) dan 'Cetak ulang struk terakhir'.")
 
     def cetak_ulang(self):
         if not self.last:
             return messagebox.showinfo("Kasir", "Belum ada transaksi.")
         self.cetak(self.last, buka_laci=False)
+
+    def laci_otomatis(self):
+        """F12: buka laci langsung tanpa tanya alasan (tetap dicatat di log laci)."""
+        if not perintah_laci(self.S):
+            return messagebox.showinfo("Laci", "Laci dinonaktifkan di Pengaturan.")
+        try:
+            kirim_raw(INIT + perintah_laci(self.S), self.S["printer"])
+            catat_laci(self.S["kasir"], "Buka laci (F12)")
+        except Exception as e:
+            messagebox.showerror("Printer bermasalah", str(e))
 
     def laci_manual(self):
         if not perintah_laci(self.S):
@@ -2042,6 +2178,8 @@ class App(tk.Tk):
                    style="Aksen.TButton").pack(side="left", padx=2)
         ttk.Button(bp, text="PDF Fee Marketing", command=self.buat_pdf_marketing,
                    style="Aksen.TButton").pack(side="left", padx=2)
+        ttk.Button(bp, text="Gabung dari banyak kasir (PDF Biro)",
+                   command=self.buat_pdf_biro_gabungan).pack(side="left", padx=(14, 2))
         ttk.Label(bp, text="  PDF terbuka otomatis, tinggal Ctrl+P untuk cetak.",
                   foreground=MUTED, font=("Segoe UI", 9)).pack(side="left")
         self.segarkan_pilihan_fee()
@@ -2065,7 +2203,7 @@ class App(tk.Tk):
 
     def segarkan_pilihan_fee(self):
         self.cb_fstiker.config(values=["Semua"] + [f"{r['no']} - {r['rombongan']}"
-                                                   for r in daftar_stiker()])
+                                                   for r in daftar_stiker_semua()])
         self.cb_fmark.config(values=["Semua"] + daftar_marketing())
 
     def _siap_pdf(self, prefix):
@@ -2102,6 +2240,40 @@ class App(tk.Tk):
         if not pdf_biro(dari, sampai, stiker, self.S, path):
             return messagebox.showinfo("Laporan", "Tidak ada belanja rombongan (bernomor stiker) "
                                                   "pada periode ini.", parent=self.t_lap)
+        self._buka_pdf(path)
+
+    def buat_pdf_biro_gabungan(self):
+        """Pilih kasir.db dari tiap komputer kasir -> digabung -> PDF Bonus Biro per rombongan."""
+        files = filedialog.askopenfilenames(
+            parent=self.t_lap, title="Pilih kasir.db dari tiap komputer kasir (boleh banyak)",
+            filetypes=[("Database kasir", "*.db"), ("Semua file", "*.*")])
+        if not files:
+            return
+        sp = self._siap_pdf("Bonus-Biro-Gabungan")
+        if not sp:
+            return
+        dari, sampai, path = sp
+        pilih = self.v_fstiker.get()
+        stiker = "" if pilih == "Semua" else pilih.split(" - ")[0].strip()
+        gab = os.path.join(tempfile.gettempdir(), "kasir_gabungan.db")
+        try:
+            ringkas = gabung_db(list(files), gab)
+            with pakai_db(gab):
+                ok = pdf_biro(dari, sampai, stiker, self.S, path)
+        except Exception as e:
+            return messagebox.showerror("Gabung gagal", str(e), parent=self.t_lap)
+        finally:
+            try:
+                os.remove(gab)
+            except OSError:
+                pass
+        info = "\n".join(f"- {n}: {j} transaksi" + (f" ({cat})" if cat else "")
+                         for n, j, cat in ringkas)
+        if not ok:
+            return messagebox.showinfo("Laporan", f"Digabung dari:\n{info}\n\nTidak ada belanja "
+                                       "rombongan (bernomor stiker) pada periode ini.",
+                                       parent=self.t_lap)
+        messagebox.showinfo("Gabung selesai", f"Digabung dari:\n{info}", parent=self.t_lap)
         self._buka_pdf(path)
 
     def buat_pdf_marketing(self):
@@ -2205,6 +2377,10 @@ class App(tk.Tk):
         petunjuk("Laci tidak terbuka? Coba 'Pin 5'")
         baris_form("Fee marketing (%)", ttk.Entry(f, textvariable=self.sv["fee_marketing"], width=8))
         petunjuk("Standar bila barang tidak punya fee marketing sendiri (contoh 3)")
+        baris_form("Barcode di struk", ttk.Checkbutton(
+            f, text="Tampilkan angka barcode di samping nama barang",
+            variable=self.sv["struk_barcode"], onvalue="1", offvalue="0"))
+        petunjuk("Contoh: Banana Strudel 0006551")
         batas = (self.register(lambda t: len(t) <= 35), "%P")
         for i in (1, 2, 3):
             baris_form(f"Pesan {i}", ttk.Entry(f, textvariable=self.sv[f"pesan{i}"], width=40,
@@ -2233,7 +2409,7 @@ class App(tk.Tk):
     def tes_cetak(self):
         self.simpan_setting_diam()
         d = dict(no="TES-0001", waktu=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                 items=[dict(kode="x", nama="Barang contoh", harga=10000, qty=2)],
+                 items=[dict(kode="0006551", nama="Banana Strudel", harga=10000, qty=2)],
                  total=20000, bayar=50000, kembali=30000, metode="Tunai", kasir=self.S["kasir"])
         self.cetak(d, buka_laci=False)
 
@@ -2386,6 +2562,110 @@ def impor_produk(data: dict, pakai_stok: bool, perbarui: bool):
                     c.execute("INSERT OR REPLACE INTO barcode_alias(barcode,kode) VALUES(?,?)",
                               (a, r["kode"]))
     return baru, ubah, lewat
+
+
+# ------------------------------------------- gabung kasir.db dari beberapa komputer
+@contextmanager
+def pakai_db(path):
+    """Sementara arahkan aplikasi ke file database lain."""
+    global DB_PATH
+    lama, DB_PATH = DB_PATH, path
+    try:
+        yield
+    finally:
+        DB_PATH = lama
+
+
+def _salin_data(s, c, awal: str) -> int:
+    """Salin transaksi, item, retur, produk dan stiker dari koneksi sumber `s` ke tujuan `c`.
+    Nomor struk/retur diberi awalan (K1-, K2-, ...) supaya tidak bentrok antar komputer."""
+    peta_trx, n = {}, 0
+    for t in s.execute("SELECT * FROM transaksi ORDER BY id"):
+        cur = c.execute(
+            "INSERT INTO transaksi(no,waktu,total,bayar,kembali,metode,kasir,marketing,"
+            "rombongan,no_stiker,diskon,ppn) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (awal + t["no"], t["waktu"], t["total"], t["bayar"], t["kembali"], t["metode"],
+             t["kasir"], t["marketing"], t["rombongan"], t["no_stiker"], t["diskon"], t["ppn"]))
+        peta_trx[t["id"]] = cur.lastrowid
+        n += 1
+    for i in s.execute("SELECT * FROM item ORDER BY id"):
+        if i["trx_id"] in peta_trx:
+            c.execute("INSERT INTO item(trx_id,kode,nama,harga,qty,fee_biro,fee_marketing) "
+                      "VALUES(?,?,?,?,?,?,?)",
+                      (peta_trx[i["trx_id"]], i["kode"], i["nama"], i["harga"], i["qty"],
+                       i["fee_biro"], i["fee_marketing"]))
+    peta_ret = {}
+    for r in s.execute("SELECT * FROM retur ORDER BY id"):
+        cur = c.execute(
+            "INSERT INTO retur(no,waktu,trx_no,metode,kasir,total,alasan,no_stiker,rombongan,"
+            "marketing) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (awal + r["no"], r["waktu"], awal + r["trx_no"] if r["trx_no"] else r["trx_no"],
+             r["metode"], r["kasir"], r["total"], r["alasan"], r["no_stiker"], r["rombongan"],
+             r["marketing"]))
+        peta_ret[r["id"]] = cur.lastrowid
+    for ri in s.execute("SELECT * FROM retur_item ORDER BY id"):
+        if ri["retur_id"] in peta_ret:
+            c.execute("INSERT INTO retur_item(retur_id,item_id,kode,nama,harga,qty,fee_biro,"
+                      "fee_marketing) VALUES(?,?,?,?,?,?,?,?)",
+                      (peta_ret[ri["retur_id"]], None, ri["kode"], ri["nama"], ri["harga"],
+                       ri["qty"], ri["fee_biro"], ri["fee_marketing"]))
+    # data pendukung: yang pertama ditemukan dipakai, sisanya diabaikan
+    for p in s.execute("SELECT kode,nama,harga,stok,harga_beli,fee_biro,fee_marketing,"
+                       "supplier,kategori FROM produk"):
+        c.execute("INSERT OR IGNORE INTO produk(kode,nama,harga,stok,harga_beli,fee_biro,"
+                  "fee_marketing,supplier,kategori) VALUES(?,?,?,?,?,?,?,?,?)", tuple(p))
+    for a in s.execute("SELECT barcode,kode FROM barcode_alias"):
+        c.execute("INSERT OR IGNORE INTO barcode_alias(barcode,kode) VALUES(?,?)", tuple(a))
+    for k in s.execute("SELECT tanggal,no,rombongan,marketing FROM stiker"):
+        c.execute("INSERT OR IGNORE INTO stiker(tanggal,no,rombongan,marketing) VALUES(?,?,?,?)",
+                  tuple(k))
+    return n
+
+
+def gabung_db(sumber: list, tujuan: str) -> list:
+    """Gabungkan kasir.db dari beberapa komputer kasir menjadi satu database baru `tujuan`.
+    File sumber TIDAK diubah (dikerjakan pada salinan). File yang isinya persis sama
+    (terpilih dua kali) hanya dihitung sekali.
+    Return [(nama_file, jumlah_transaksi, catatan), ...]."""
+    if os.path.exists(tujuan):
+        os.remove(tujuan)
+    with pakai_db(tujuan):
+        init_db()
+    ringkas, sudah = [], set()
+    tmp = tempfile.mkdtemp(prefix="gabung_")
+    try:
+        for i, src in enumerate(sumber, 1):
+            with open(src, "rb") as fh:
+                isi = fh.read()
+            sidik = hashlib.sha1(isi).hexdigest()
+            if sidik in sudah:
+                ringkas.append((os.path.basename(src), 0, "isi sama dengan file sebelumnya, dilewati"))
+                continue
+            sudah.add(sidik)
+            salin = os.path.join(tmp, f"k{i}.db")
+            with open(salin, "wb") as fh:
+                fh.write(isi)
+            with pakai_db(salin):
+                init_db()  # naikkan skema bila file berasal dari versi lama
+            s = sqlite3.connect(salin)
+            s.row_factory = sqlite3.Row
+            try:
+                with pakai_db(tujuan), conn() as c:
+                    n = _salin_data(s, c, f"K{i}-")
+            finally:
+                s.close()
+            ringkas.append((os.path.basename(src), n, ""))
+    finally:
+        for f in os.listdir(tmp):
+            try:
+                os.remove(os.path.join(tmp, f))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmp)
+        except OSError:
+            pass
+    return ringkas
 
 
 if __name__ == "__main__":
